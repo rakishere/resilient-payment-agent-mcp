@@ -54,7 +54,7 @@ class McpAdapter:
             http_resp = self.client.post(self.url, content=body, headers=headers)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise McpUnavailable("MCP endpoint cannot be reached") from exc
-        if http_resp.status_code in (500, 502, 503, 504):
+        if http_resp.status_code >= 500:
             raise McpUnavailable(f"MCP endpoint HTTP {http_resp.status_code}")
         if http_resp.status_code in (401, 403):
             raise NotAuthorized("MCP authorization denied: no fallback allowed")
@@ -66,9 +66,16 @@ class McpAdapter:
             payload = http_resp.json()
         except (ValueError, TypeError) as exc:
             raise McpUnavailable("MCP returned malformed JSON") from exc
+        if not isinstance(payload, dict):
+            raise McpUnavailable("MCP response is not a JSON-RPC object")
         if payload.get("error"):
-            raise ConfigurationError("MCP JSON-RPC error: " + str(payload["error"].get("message")))
-        return payload.get("result", {})
+            error = payload["error"]
+            message = error.get("message") if isinstance(error, dict) else error
+            raise ConfigurationError("MCP JSON-RPC error: " + str(message))
+        result = payload.get("result", {})
+        if not isinstance(result, dict):
+            raise McpUnavailable("MCP JSON-RPC result is not an object")
+        return result
 
     def _initialize(self):
         if self._initialized:
@@ -101,7 +108,12 @@ class McpAdapter:
         data = result.get("structuredContent")
         if not isinstance(data, dict):
             raise McpUnavailable("MCP tool response missing structuredContent")
-        item = PaymentStatus.from_dict(data)
+        try:
+            item = PaymentStatus.from_dict(data)
+        except ProviderUnavailable as exc:
+            # Bad fields from the MCP server are an MCP fault, not a Stripe outage.
+            # A livemode=true payload still raises NotAuthorized and never falls back.
+            raise McpUnavailable("MCP tool response is malformed") from exc
         if item.payment_intent_id != payment_intent_id:
             raise McpUnavailable("MCP returned the wrong PaymentIntent")
         return item

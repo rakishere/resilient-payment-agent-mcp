@@ -18,6 +18,19 @@ Parameters:
     Type: String
     Default: '0'
     AllowedValues: ['0', '1']
+  FallbackRateAlarmPercent:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    MaxValue: 100
+    Description: Alarm when this percent or more of answers in 5 minutes are served by the direct API fallback
+  AlarmTopicArn:
+    Type: String
+    Default: ''
+    Description: Optional SNS topic ARN to notify when the fallback alarm changes state (leave blank for none)
+
+Conditions:
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, '']]
 
 Globals:
   Function:
@@ -69,6 +82,8 @@ Resources:
       CodeUri: .
       Handler: app.agent_lambda.lambda_handler
       Description: Bedrock agent with MCP + direct Stripe fallback
+      LoggingConfig:
+        LogGroup: !Ref AgentLogGroup
       Environment:
         Variables:
           MCP_URL: !Sub 'https://${PaymentApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/Prod/mcp'
@@ -95,6 +110,70 @@ Resources:
             Path: /chat
             Method: post
 
+  # Stack-owned log group (avoids clashing with an auto-created /aws/lambda/... group).
+  AgentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/resilient-payment-agent/${AWS::StackName}/agent'
+      RetentionInDays: 14
+
+  # Turns the router's "payment_status path=..." log lines into CloudWatch metrics.
+  McpPathMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref AgentLogGroup
+      FilterPattern: '"payment_status path=mcp"'
+      MetricTransformations:
+        - MetricNamespace: !Sub 'ResilientPaymentAgent/${AWS::StackName}'
+          MetricName: McpPathCount
+          MetricValue: '1'
+          DefaultValue: 0
+
+  DirectApiPathMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref AgentLogGroup
+      FilterPattern: '"payment_status path=direct_api"'
+      MetricTransformations:
+        - MetricNamespace: !Sub 'ResilientPaymentAgent/${AWS::StackName}'
+          MetricName: DirectApiPathCount
+          MetricValue: '1'
+          DefaultValue: 0
+
+  FallbackRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: [McpPathMetricFilter, DirectApiPathMetricFilter]
+    Properties:
+      AlarmDescription: Share of payment-status answers served by the direct Stripe API fallback is high; check MCP server health.
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: !Ref FallbackRateAlarmPercent
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      OKActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      Metrics:
+        - Id: direct
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Sub 'ResilientPaymentAgent/${AWS::StackName}'
+              MetricName: DirectApiPathCount
+            Period: 300
+            Stat: Sum
+        - Id: mcp
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Sub 'ResilientPaymentAgent/${AWS::StackName}'
+              MetricName: McpPathCount
+            Period: 300
+            Stat: Sum
+        - Id: fallbackrate
+          Label: Fallback rate (percent)
+          ReturnData: true
+          Expression: '100 * FILL(direct, 0) / (FILL(direct, 0) + FILL(mcp, 0))'
+
 Outputs:
   ChatUrl:
     Description: IAM-protected chat endpoint; call via signed script
@@ -106,3 +185,8 @@ Outputs:
     Value: !Ref AgentFunction
   McpLambdaName:
     Value: !Ref McpServerFunction
+  AgentLogGroupName:
+    Description: CloudWatch log group with payment_status path=... lines
+    Value: !Ref AgentLogGroup
+  FallbackRateAlarmName:
+    Value: !Ref FallbackRateAlarm

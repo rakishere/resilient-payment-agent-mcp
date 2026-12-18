@@ -20,7 +20,7 @@ class PaymentAgent:
         self.bedrock = bedrock
 
     def answer(self, payment_intent_id, question=None, use_ai=True, mode="auto"):
-        # Validated before any LLM call; caller cannot request another user's record.
+        # Validated before any LLM call: only allowlisted sandbox PaymentIntent IDs are accepted.
         validate_payment_id(payment_intent_id)
         if not use_ai:
             payment = self.router.get_status(payment_intent_id, mode=mode)
@@ -64,6 +64,9 @@ class PaymentAgent:
                 modelId=model_id,
                 system=[{"text": "Respond concisely using only the payment data returned by the tool. No guesses."}],
                 messages=messages,
+                # Converse requires toolConfig whenever the history holds toolUse/toolResult blocks.
+                # No toolChoice here, so the model is free to answer in text.
+                toolConfig={"tools": tools},
                 inferenceConfig={"maxTokens": 250, "temperature": 0},
             )
             lines = [c["text"] for c in second["output"]["message"]["content"] if "text" in c]

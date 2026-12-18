@@ -5,7 +5,10 @@ import logging
 from .agent import PaymentAgent
 from .errors import PaymentError
 
+# The Lambda runtime installs its own root handler, so basicConfig() alone is a no-op there.
+# Set the level explicitly so the INFO "payment_status path=..." lines reach CloudWatch.
 logging.basicConfig(level=logging.INFO)
+logging.getLogger().setLevel(logging.INFO)
 AGENT = PaymentAgent()  # warm Lambda execution environments reuse the breaker state
 
 
