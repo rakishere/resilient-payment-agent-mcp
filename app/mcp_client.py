@@ -55,7 +55,10 @@ class McpAdapter:
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise McpUnavailable("MCP endpoint cannot be reached") from exc
         if http_resp.status_code >= 500:
-            raise McpUnavailable(f"MCP endpoint HTTP {http_resp.status_code}")
+            # Gateway error type and a short body snippet make 5xx causes diagnosable from logs.
+            error_type = http_resp.headers.get("x-amzn-errortype", "-")
+            snippet = " ".join(http_resp.text[:200].split())
+            raise McpUnavailable(f"MCP endpoint HTTP {http_resp.status_code} type={error_type} body={snippet}")
         if http_resp.status_code in (401, 403):
             raise NotAuthorized("MCP authorization denied: no fallback allowed")
         if http_resp.status_code >= 400:

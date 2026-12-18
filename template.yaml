@@ -44,13 +44,32 @@ Globals:
         ALLOWED_PAYMENT_INTENT_IDS: !Ref AllowedPaymentIntentIds
 
 Resources:
-  PaymentApi:
+  # Two IAM-protected APIs. One shared API would form a dependency loop: the agent needs the
+  # API's URL, while the API's /chat route needs the agent function.
+  McpApi:
     Type: AWS::Serverless::Api
     Properties:
       StageName: Prod
       EndpointConfiguration: REGIONAL
       Auth:
         DefaultAuthorizer: AWS_IAM
+        # NONE: API Gateway invokes the Lambda through its resource-based permission.
+        # The SAM default (CALLER_CREDENTIALS) would require every caller, including the
+        # agent's role, to hold lambda:InvokeFunction, and fails with a bare HTTP 500 otherwise.
+        InvokeRole: NONE
+      TracingEnabled: true
+
+  ChatApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: Prod
+      EndpointConfiguration: REGIONAL
+      Auth:
+        DefaultAuthorizer: AWS_IAM
+        # NONE: API Gateway invokes the Lambda through its resource-based permission.
+        # The SAM default (CALLER_CREDENTIALS) would require every caller, including the
+        # agent's role, to hold lambda:InvokeFunction, and fails with a bare HTTP 500 otherwise.
+        InvokeRole: NONE
       TracingEnabled: true
 
   McpServerFunction:
@@ -72,7 +91,7 @@ Resources:
         McpPost:
           Type: Api
           Properties:
-            RestApiId: !Ref PaymentApi
+            RestApiId: !Ref McpApi
             Path: /mcp
             Method: post
 
@@ -86,7 +105,7 @@ Resources:
         LogGroup: !Ref AgentLogGroup
       Environment:
         Variables:
-          MCP_URL: !Sub 'https://${PaymentApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/Prod/mcp'
+          MCP_URL: !Sub 'https://${McpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/Prod/mcp'
           MCP_AWS_IAM: '1'
           BEDROCK_MODEL_ID: !Ref BedrockModelId
       Policies:
@@ -97,7 +116,7 @@ Resources:
               Resource: !Ref StripeSecretArn
             - Effect: Allow
               Action: execute-api:Invoke
-              Resource: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${PaymentApi}/Prod/POST/mcp'
+              Resource: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${McpApi}/Prod/POST/mcp'
             - Effect: Allow
               Action: bedrock:InvokeModel
               Resource:
@@ -106,7 +125,7 @@ Resources:
         ChatPost:
           Type: Api
           Properties:
-            RestApiId: !Ref PaymentApi
+            RestApiId: !Ref ChatApi
             Path: /chat
             Method: post
 
@@ -177,10 +196,10 @@ Resources:
 Outputs:
   ChatUrl:
     Description: IAM-protected chat endpoint; call via signed script
-    Value: !Sub 'https://${PaymentApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/Prod/chat'
+    Value: !Sub 'https://${ChatApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/Prod/chat'
   McpUrl:
     Description: IAM-protected MCP endpoint
-    Value: !Sub 'https://${PaymentApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/Prod/mcp'
+    Value: !Sub 'https://${McpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/Prod/mcp'
   AgentLambdaName:
     Value: !Ref AgentFunction
   McpLambdaName:

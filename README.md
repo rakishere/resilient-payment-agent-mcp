@@ -7,7 +7,7 @@
 ![AWS Resilient AI Payment Agent diagram](design/architecture.png)
 
 ```text
-                            AWS API Gateway (IAM auth)
+                         Chat API - API Gateway (IAM auth)
                                      |
                                 POST /chat
                                      |
@@ -19,7 +19,8 @@
                          /                       \
              primary MCP adapter          fallback HTTP adapter
                          |                       |
-                API Gateway /mcp                  |
+         MCP API - API Gateway /mcp              |
+              (IAM auth)                         |
                          |                       |
                      MCP Lambda                  |
                          |                       |
@@ -187,6 +188,8 @@ At prompts, provide:
 - `AlarmTopicArn`: leave blank, or paste an existing SNS topic ARN to get notified
 - Allow the IAM resources to be created and deploy (supply deployment capabilities if requested)
 
+The stack creates two IAM-protected APIs, one for `/chat` and one for `/mcp`. They are separate because one shared API would form a CloudFormation dependency loop (the agent needs the MCP URL, and the API's `/chat` route needs the agent). Both set `InvokeRole: NONE`, so API Gateway invokes each Lambda through its own resource-based permission; callers need only `execute-api:Invoke`.
+
 After deployment, note the `ChatUrl`, `McpUrl`, `AgentLogGroupName` and `FallbackRateAlarmName` CloudFormation outputs. The API Gateway endpoints use **AWS IAM authentication**. They cannot be called anonymously with an ordinary `curl` command.
 
 ### Invoke the deployed agent from PowerShell
@@ -215,7 +218,7 @@ Alternatively, use `sam deploy` with `SimulateMcpOutage=1`; restore it to `0` af
 
 ## 4. Governance, resilience, and limits
 
-- **Authorization:** `/chat` and `/mcp` use API Gateway IAM. Both adapters validate the explicit `ALLOWED_PAYMENT_INTENT_IDS` allowlist. The Stripe key must start with `sk_test_`; live responses are rejected if `livemode` isn't `false`.
+- **Authorization:** `/chat` and `/mcp` use API Gateway IAM. The agent's role may invoke only `POST /mcp`; it has no `lambda:InvokeFunction` permission. Both adapters validate the explicit `ALLOWED_PAYMENT_INTENT_IDS` allowlist. The Stripe key must start with `sk_test_`; live responses are rejected if `livemode` isn't `false`.
 - **Least privilege:** Lambda IAM roles can read the specified secret; the agent may invoke `/mcp` and its configured Bedrock model. Stripe is *read only* in application code. For a real product, use a **restricted sandbox Stripe key with only necessary read privileges**.
 - **Fallback:** only MCP transport failures, 5xx responses and malformed responses trigger fallback. Unauthorized IDs, credential failures, and known Stripe API outages are rejected; the direct adapter must **not bypass authorization**. See [When we fall back](#when-we-fall-back-and-when-we-never-fall-back).
 - **Testing:** `pytest` uses fake HTTP transports and service implementations. There are **no real Stripe calls in the tests**. Test scripts do not create payments.
