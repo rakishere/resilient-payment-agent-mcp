@@ -72,6 +72,17 @@ Notes:
 
 Each row is covered by [tests/test_mcp_client_failures.py](tests/test_mcp_client_failures.py).
 
+### Fail-loud switch: `FALLBACK_ENABLED`
+
+| Value | Behavior | Use it in |
+|---|---|---|
+| `true` (default) | MCP failures in the **Fall back** rows above are answered by the direct API, with the circuit breaker. | **Production**, where a correct answer matters more than which path served it. |
+| `false` | No fallback and no breaker. Every request tries MCP, and an MCP failure returns `503 MCP_UNAVAILABLE`. | **Non-production** (dev, test, staging), so a broken MCP path fails tests and deploy checks instead of being hidden. |
+
+Fallback that works well can hide a dead primary path: every answer is still correct, and only the `path` field shows that MCP was never used. Turning fallback off outside production makes that failure loud. The **Reject** rows above behave the same either way.
+
+Set it with the `FallbackEnabled` stack parameter (`true` or `false`), which becomes the agent Lambda's `FALLBACK_ENABLED` environment variable. Locally: `$env:FALLBACK_ENABLED = 'false'`. The values `false`, `0`, `no` and `off` turn it off; anything else, or unset, leaves it on.
+
 ## 0. Requirements
 
 - **Python 3.12** (matching Lambda runtime), Windows PowerShell or other terminal.
@@ -184,13 +195,24 @@ At prompts, provide:
 - `AllowedPaymentIntentIds`: paste your `pi_...` ID (comma-separated multiple IDs supported)
 - `BedrockModelId`: `amazon.nova-lite-v1:0` or a supported model/inference-profile ID
 - `SimulateMcpOutage`: `0`
+- `FallbackEnabled`: `true` for production, `false` for non-production (see [Fail-loud switch](#fail-loud-switch-fallback_enabled))
 - `FallbackRateAlarmPercent`: `20` (alarm when 20% or more of answers in 5 minutes used the fallback)
 - `AlarmTopicArn`: leave blank, or paste an existing SNS topic ARN to get notified
 - Allow the IAM resources to be created and deploy (supply deployment capabilities if requested)
 
 The stack creates two IAM-protected APIs, one for `/chat` and one for `/mcp`. They are separate because one shared API would form a CloudFormation dependency loop (the agent needs the MCP URL, and the API's `/chat` route needs the agent). Both set `InvokeRole: NONE`, so API Gateway invokes each Lambda through its own resource-based permission; callers need only `execute-api:Invoke`.
 
-After deployment, note the `ChatUrl`, `McpUrl`, `AgentLogGroupName` and `FallbackRateAlarmName` CloudFormation outputs. The API Gateway endpoints use **AWS IAM authentication**. They cannot be called anonymously with an ordinary `curl` command.
+After deployment, note the `ChatUrl`, `McpUrl`, `AgentLogGroupName`, `FallbackRateAlarmName` and `McpPathMissingAlarmName` CloudFormation outputs. The API Gateway endpoints use **AWS IAM authentication**. They cannot be called anonymously with an ordinary `curl` command.
+
+### Run the smoke test right after `sam deploy`
+
+Run this immediately after every deploy. It sends one signed `/chat` request (no Bedrock, so no token cost) and exits with code 1 unless the answer came through MCP:
+
+```powershell
+python scripts/smoke_test.py --stack-name resilient-stripe-sandbox --region us-east-1 --payment-id 'pi_REPLACE'
+```
+
+Expected: `PASS: path=mcp, payment status=...`. A correct answer with `path=direct_api` is a **failure**: the fallback is covering for a broken MCP path. You can pass `--url <ChatUrl>` instead of `--stack-name`, and add `--with-ai` to exercise Bedrock as well. Because it exits non-zero on failure, it can gate a CI/CD pipeline.
 
 ### Invoke the deployed agent from PowerShell
 
@@ -210,7 +232,7 @@ python scripts/aws_chat.py --url 'https://REPLACE.execute-api.us-east-1.amazonaw
 
 Use the AWS Lambda console to temporarily change the `SIMULATE_MCP_OUTAGE` environment variable of **McpServerFunction** to `1` (you can find the function name in CloudFormation stack outputs). This makes the MCP endpoint respond with HTTP 503. Run the signed `/chat` script again: the response should still succeed, with `"path": "direct_api"`. Restore the variable to `0`. Once the 15-second breaker cooldown has passed, the next request probes MCP and returns to `"path": "mcp"`. Each warm Lambda instance has its own breaker, so an instance that never saw the outage uses MCP straight away.
 
-To watch the alarm, run several `/chat` requests during the outage, then open CloudWatch > Alarms > `FallbackRateAlarmName`. Metrics are published per 5-minute period, so allow a few minutes for the state to change.
+To watch the alarms, run several `/chat` requests during the outage, then open CloudWatch > Alarms. `FallbackRateAlarmName` fires because the fallback share is high, and `McpPathMissingAlarmName` fires because lookups are arriving but none are answered through MCP. With `FallbackEnabled=false`, the requests return `503 MCP_UNAVAILABLE` instead, and `McpPathMissingAlarmName` still fires. Metrics are published per 5-minute period, so allow a few minutes for the state to change.
 
 Alternatively, use `sam deploy` with `SimulateMcpOutage=1`; restore it to `0` afterward. Allow a short time for Lambda configuration changes to take effect.
 
@@ -220,11 +242,15 @@ Alternatively, use `sam deploy` with `SimulateMcpOutage=1`; restore it to `0` af
 
 - **Authorization:** `/chat` and `/mcp` use API Gateway IAM. The agent's role may invoke only `POST /mcp`; it has no `lambda:InvokeFunction` permission. Both adapters validate the explicit `ALLOWED_PAYMENT_INTENT_IDS` allowlist. The Stripe key must start with `sk_test_`; live responses are rejected if `livemode` isn't `false`.
 - **Least privilege:** Lambda IAM roles can read the specified secret; the agent may invoke `/mcp` and its configured Bedrock model. Stripe is *read only* in application code. For a real product, use a **restricted sandbox Stripe key with only necessary read privileges**.
-- **Fallback:** only MCP transport failures, 5xx responses and malformed responses trigger fallback. Unauthorized IDs, credential failures, and known Stripe API outages are rejected; the direct adapter must **not bypass authorization**. See [When we fall back](#when-we-fall-back-and-when-we-never-fall-back).
+- **Fallback:** only MCP transport failures, 5xx responses and malformed responses trigger fallback. Unauthorized IDs, credential failures, and known Stripe API outages are rejected; the direct adapter must **not bypass authorization**. See [When we fall back](#when-we-fall-back-and-when-we-never-fall-back). Set `FallbackEnabled=false` outside production to turn fallback off entirely.
 - **Testing:** `pytest` uses fake HTTP transports and service implementations. There are **no real Stripe calls in the tests**. Test scripts do not create payments.
 - **Governance:** there is one read-only business contract and both adapters return identical fields. Changes to business semantics should be tested against both paths.
-- **Operational observability:** the agent Lambda logs to a stack-owned log group (output `AgentLogGroupName`). Every answer logs `payment_status path=mcp` or `payment_status path=direct_api`, and each MCP failure logs `mcp_transport_unavailable`. Two metric filters turn the path lines into the `McpPathCount` and `DirectApiPathCount` metrics (namespace `ResilientPaymentAgent/<stack name>`), and `FallbackRateAlarm` fires when the fallback share in a 5-minute period reaches `FallbackRateAlarmPercent`. A production version would add latency and error alarms too. Never log secret keys.
-- **Cost:** the alarm uses three metrics (two from log filters plus one metric math expression), which CloudWatch bills per metric per month. Log storage is kept 14 days. Redundant integrations add maintenance and test coverage, but **do not require duplicate payment business logic**. Because this uses serverless functions rather than always-on EC2, most compute charges scale with requests. Additional API Gateway calls are made for MCP initialize, tool discovery, and calls in this learning implementation.
+- **Operational observability:** the agent Lambda logs to a stack-owned log group (output `AgentLogGroupName`). Every answer logs `payment_status path=mcp` or `payment_status path=direct_api`, and each MCP failure logs `mcp_transport_unavailable`. Every lookup that reaches the router also logs `payment_lookup`. Three metric filters turn these lines into the `McpPathCount`, `DirectApiPathCount` and `PaymentLookupCount` metrics (namespace `ResilientPaymentAgent/<stack name>`). Two alarms use them, both over 5-minute periods:
+  - `FallbackRateAlarm` fires when the fallback share reaches `FallbackRateAlarmPercent`.
+  - `McpPathMissingAlarm` fires when `/chat` handled payment lookups but **zero** went through MCP. It catches a dead MCP path whether fallback hides it (`FallbackEnabled=true`) or the requests fail (`false`). It counts lookups that reached the router rather than raw API Gateway requests, so unsigned calls and rejected IDs, which never go to MCP, cannot set it off.
+
+  A production version would add latency and error alarms too. Never log secret keys.
+- **Cost:** the three log-filter metrics are custom metrics, and each alarm is billed for the three metrics it uses (two inputs plus a metric math expression). CloudWatch bills both per metric per month. Log storage is kept 14 days. Redundant integrations add maintenance and test coverage, but **do not require duplicate payment business logic**. Because this uses serverless functions rather than always-on EC2, most compute charges scale with requests. Additional API Gateway calls are made for MCP initialize, tool discovery, and calls in this learning implementation.
 - **Not protected:** If Stripe itself is down, both paths fail. If Bedrock is down, the AI summary fails (you can still run CLI `--no-ai` or supply a deterministic non-AI app mode). This is not a fully independent business continuity platform.
 - **Scale:** the current breaker is process-local. In a larger service, consider centralized health signals, rate limits, retries with jitter, and per-dependency SLOs. Each Lambda instance can have different breaker state.
 - **Data safety:** This sample is not for handling real cardholder data. It uses PaymentIntent IDs and minimal response fields only; do not collect card numbers or payment methods in the agent.
@@ -238,7 +264,7 @@ When finished:
 sam delete --stack-name resilient-stripe-sandbox --region us-east-1
 ```
 
-`sam delete` removes the stack, including the agent log group, metric filters and alarm. Some items are not part of the stack and stay behind:
+`sam delete` removes the stack, including the agent log group, metric filters and alarms. Some items are not part of the stack and stay behind:
 
 - The MCP function's log group `/aws/lambda/<McpLambdaName>` (Lambda creates it on first run). Delete it in CloudWatch > Log groups.
 - `samconfig.toml` and `.aws-sam/` in your project folder, written by `sam deploy --guided` and `sam build`.
@@ -262,9 +288,10 @@ resilient-payment-agent-mcp/
     resilience.py        # router, circuit breaker, fallback
     stripe_api.py        # direct read-only Stripe API adapter
   scripts/aws_chat.py    # signed AWS API Gateway /chat caller
+  scripts/smoke_test.py  # post-deploy check: fails unless /chat answers via path=mcp
   design/architecture.png  # architecture diagram
   tests/                 # unit and failure injection tests
-  template.yaml          # AWS SAM deployment, IAM, API Gateway, fallback alarm
+  template.yaml          # AWS SAM deployment, IAM, API Gateway, alarms
   requirements.txt
   requirements-dev.txt
   .env.example

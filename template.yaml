@@ -18,6 +18,11 @@ Parameters:
     Type: String
     Default: '0'
     AllowedValues: ['0', '1']
+  FallbackEnabled:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: true in production (MCP failures fall back to the direct API). false in non-production, so an MCP failure returns an error instead of being hidden.
   FallbackRateAlarmPercent:
     Type: Number
     Default: 20
@@ -27,7 +32,7 @@ Parameters:
   AlarmTopicArn:
     Type: String
     Default: ''
-    Description: Optional SNS topic ARN to notify when the fallback alarm changes state (leave blank for none)
+    Description: Optional SNS topic ARN to notify when an alarm changes state (leave blank for none)
 
 Conditions:
   HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, '']]
@@ -108,6 +113,7 @@ Resources:
           MCP_URL: !Sub 'https://${McpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/Prod/mcp'
           MCP_AWS_IAM: '1'
           BEDROCK_MODEL_ID: !Ref BedrockModelId
+          FALLBACK_ENABLED: !Ref FallbackEnabled
       Policies:
         - Version: '2012-10-17'
           Statement:
@@ -159,6 +165,18 @@ Resources:
           MetricValue: '1'
           DefaultValue: 0
 
+  # Every payment lookup that reached the router, whichever path served it (or none).
+  PaymentLookupMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref AgentLogGroup
+      FilterPattern: '"payment_lookup"'
+      MetricTransformations:
+        - MetricNamespace: !Sub 'ResilientPaymentAgent/${AWS::StackName}'
+          MetricName: PaymentLookupCount
+          MetricValue: '1'
+          DefaultValue: 0
+
   FallbackRateAlarm:
     Type: AWS::CloudWatch::Alarm
     DependsOn: [McpPathMetricFilter, DirectApiPathMetricFilter]
@@ -193,6 +211,42 @@ Resources:
           ReturnData: true
           Expression: '100 * FILL(direct, 0) / (FILL(direct, 0) + FILL(mcp, 0))'
 
+  # Fires when /chat is handling payment lookups but none of them went through MCP:
+  # either every answer came from the fallback, or (with FallbackEnabled=false) every lookup failed.
+  McpPathMissingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: [McpPathMetricFilter, PaymentLookupMetricFilter]
+    Properties:
+      AlarmDescription: /chat is receiving payment lookups but zero were served by the MCP path in 5 minutes; check the MCP server and its API.
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: 1
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      OKActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+      Metrics:
+        - Id: lookups
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Sub 'ResilientPaymentAgent/${AWS::StackName}'
+              MetricName: PaymentLookupCount
+            Period: 300
+            Stat: Sum
+        - Id: mcp
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Sub 'ResilientPaymentAgent/${AWS::StackName}'
+              MetricName: McpPathCount
+            Period: 300
+            Stat: Sum
+        - Id: mcpmissing
+          Label: Lookups with zero MCP answers (1 = yes)
+          ReturnData: true
+          Expression: 'IF(FILL(lookups, 0) > 0 AND FILL(mcp, 0) == 0, 1, 0)'
+
 Outputs:
   ChatUrl:
     Description: IAM-protected chat endpoint; call via signed script
@@ -209,3 +263,5 @@ Outputs:
     Value: !Ref AgentLogGroup
   FallbackRateAlarmName:
     Value: !Ref FallbackRateAlarm
+  McpPathMissingAlarmName:
+    Value: !Ref McpPathMissingAlarm
