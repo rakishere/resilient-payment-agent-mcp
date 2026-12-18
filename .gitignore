@@ -8,5 +8,3 @@ outage.flag
 .aws-sam/
 samconfig.toml
 *.zip
-linkedin-post-review.md
-findings.txt
